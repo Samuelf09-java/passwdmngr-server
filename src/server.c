@@ -429,6 +429,7 @@ static void free_accounts() {
         if (accounts[i].email)
             free(accounts[i].email);
     free(accounts);
+    accounts = NULL;
     pthread_mutex_unlock(&accounts_lock);
 }
 
@@ -448,15 +449,18 @@ static int save_accounts() {
     int      email_space = (sizeof(uint16_t) + 25) * num_accounts;
     int      write_len   = sizeof(ServerAccountHeader);
     uint8_t *write_buf =
-        ec_realloc(hdr, sizeof(ServerAccountHeader) + (sizeof(ServerAccount) * num_accounts) + email_space);
+        ec_realloc(hdr, sizeof(ServerAccountHeader) +
+                            ((sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *)) * num_accounts) + email_space);
     hdr = (ServerAccountHeader *)write_buf;
 
     uint8_t *accounts_buf = write_buf + write_len;
     int      it           = 0;
-    for (uint8_t *p = accounts_buf; p < accounts_buf + num_accounts * sizeof(ServerAccount); p += sizeof(ServerAccount))
-        memcpy(p, &accounts[it++], sizeof(ServerAccount));
+    for (uint8_t *p = accounts_buf;
+         p < accounts_buf + num_accounts * (sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *));
+         p += (sizeof(ServerAccount)) - sizeof(uint16_t) - sizeof(char *))
+        memcpy(p, &accounts[it++], (sizeof(ServerAccount)) - sizeof(uint16_t) - sizeof(char *));
 
-    write_len += sizeof(ServerAccount) * num_accounts;
+    write_len += (sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *)) * num_accounts;
     int written_email_len = 0;
 
     for (int i = 0; i < num_accounts; i++) {
@@ -940,7 +944,7 @@ static cJSON *run_create_account(cJSON *request, ThreadData *tdata) {
                 if ((!username_hash || !password_hash || !auth_pk) &&
                     !strcmp(email, verification_codes[i].new_acc->email)) {
                     verification_codes[i].code        = gen_verification_code();
-                    verification_codes[i].expire_time = time(NULL) + (60 * 60);
+                    verification_codes[i].expire_time = time(NULL) + (10 * 60);
 
                     code = i;
                 } else {
@@ -967,9 +971,13 @@ static cJSON *run_create_account(cJSON *request, ThreadData *tdata) {
 
         int code_idx = -1;
 
-        if (code >= 0)
+        if (code >= 0) {
+            if (request_resend_obj->type == cJSON_True) { // generate new code
+                verification_codes[code].code        = gen_verification_code();
+                verification_codes[code].expire_time = time(NULL) + (10 * 60);
+            }
             code = verification_codes[code].code;
-        else {
+        } else {
 
             // no code to resend
             if (!username_hash || !password_hash || !auth_pk || !salt || !auth_seed_id) {
@@ -1007,7 +1015,7 @@ static cJSON *run_create_account(cJSON *request, ThreadData *tdata) {
             code = gen_verification_code();
 
             verification_codes[code_idx].code           = code;
-            verification_codes[code_idx].expire_time    = time(NULL) + 60 * 60; // 1 hour;
+            verification_codes[code_idx].expire_time    = time(NULL) + 10 * 60; // 10 minutes;
             verification_codes[code_idx].request_ip_src = strdup(tdata->ip);
             verification_codes[code_idx].type           = D_CA_EMAIL_VERIFICATION_CODE;
         }
@@ -1430,7 +1438,7 @@ static cJSON *run_update_account(cJSON *request, ThreadData *tdata) {
                 if ((time_t)verification_codes[i].expire_time < time(NULL)) {
                     if (resend && !strcmp(new_email, verification_codes[i].new_acc->email)) {
                         verification_codes[i].code        = gen_verification_code();
-                        verification_codes[i].expire_time = time(NULL) + (60 * 60);
+                        verification_codes[i].expire_time = time(NULL) + (10 * 60);
 
                         code = i;
                     } else {
@@ -1481,7 +1489,7 @@ static cJSON *run_update_account(cJSON *request, ThreadData *tdata) {
                 code = gen_verification_code();
 
                 verification_codes[code_idx].code           = code;
-                verification_codes[code_idx].expire_time    = time(NULL) + 60 * 60; // 1 hour;
+                verification_codes[code_idx].expire_time    = time(NULL) + 10 * 60; // 1 hour;
                 verification_codes[code_idx].request_ip_src = strdup(tdata->ip);
                 verification_codes[code_idx].type           = D_UA_EMAIL_VERIFICATION_CODE;
             }
@@ -2821,9 +2829,8 @@ static void *save_thread(void *arg) {
         if (err)
             plog(PLOG_WARN, "Failed to save data to persistent storage! (accounts save %s) (tokens save %s)",
                  (err & 1) ? "failed" : "ok", (err & 2) ? "failed" : "ok");
-        else
-            L_DEBUG("Successfully saved data to persistent storage");
     }
+
     return NULL;
 }
 
@@ -2920,14 +2927,17 @@ int main() {
         int i        = 0;
 
         for (uint8_t *p = accounts_buf + sizeof(ServerAccountHeader);
-             p < accounts_buf + sizeof(ServerAccountHeader) + num_accounts * sizeof(ServerAccount);
-             p += sizeof(ServerAccount))
-            memcpy(&accounts[i++], p, sizeof(ServerAccount));
+             p < accounts_buf + sizeof(ServerAccountHeader) +
+                     num_accounts * (sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *));
+             p += (sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *)))
+            memcpy(&accounts[i++], p, (sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *)));
 
-        uint8_t *email_start = accounts_buf + sizeof(ServerAccountHeader) + (sizeof(ServerAccount) * num_accounts);
+        uint8_t *email_start = accounts_buf + sizeof(ServerAccountHeader) +
+                               ((sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *)) * num_accounts);
 
         int bytes_read     = 0;
-        int remaining_size = fsize - (sizeof(ServerAccountHeader) + (sizeof(ServerAccount) * num_accounts));
+        int remaining_size = fsize - (sizeof(ServerAccountHeader) +
+                                      ((sizeof(ServerAccount) - sizeof(uint16_t) - sizeof(char *)) * num_accounts));
 
         for (int j = 0; j < num_accounts; j++) {
             if (remaining_size - bytes_read < (int64_t)sizeof(uint16_t)) {
