@@ -36,4 +36,7 @@ Thumbs.db
 *.tmp
 *.bck
 
-ca.crt
+# Certificates & private keys
+*.crt
+*.key
+*.srl

@@ -15,6 +15,9 @@
 // max bytes to send in a packet
 #define VAULT_CHUNK_SIZE 4096
 
+// max response size client should expect
+#define MAX_RESPONSE_LEN 4096
+
 // expected vault header info
 #define V_MAGIC "PWMNGR"
 #define V_VERSION 2
@@ -26,11 +29,11 @@
 #define SALT_LEN crypto_pwhash_SALTBYTES
 #define UNAME_HASH_LEN HASH_LEN
 #define PASSWD_HASH_LEN HASH_LEN + SALT_LEN
-#define AUTH_PK_LEN crypto_sign_PUBLICKEYBYTES
-#define AUTH_SK_LEN crypto_sign_SECRETKEYBYTES
+#define AUTH_PK_LEN 2592 // no public macros for ML-DSA; define explicitly
+#define AUTH_SK_LEN 4896
 #define TOKEN_LEN HASH_LEN
 #define CHALLENGE_LEN HASH_LEN
-#define SIGNATURE_LEN crypto_sign_BYTES
+#define SIGNATURE_LEN 4627
 #define RK_LEN AES_KEY_LEN
 
 // copied from client-side; only magic, version, hash, and timestamp are really used

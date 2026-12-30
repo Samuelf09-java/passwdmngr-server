@@ -7,6 +7,7 @@
 #include <arpa/inet.h>
 #include <curl/curl.h>
 #include <fcntl.h>
+#include <openssl/core_names.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <signal.h>
@@ -702,6 +703,50 @@ static int save_tokens() {
     pthread_mutex_unlock(&tokens_lock);
 
     return 0; // success
+}
+
+int auth_verify_challenge(EVP_PKEY *public_key, const unsigned char challenge[CHALLENGE_LEN],
+                          const unsigned char signature[SIGNATURE_LEN]) {
+    EVP_PKEY_CTX *ctx   = NULL;
+    int           valid = 0;
+
+    ctx = EVP_PKEY_CTX_new_from_pkey(NULL, public_key, NULL);
+
+    if (!ctx)
+        return 0;
+
+    if (EVP_PKEY_verify_message_init(ctx, NULL, NULL) != 1)
+        goto cleanup;
+
+    valid = EVP_PKEY_verify(ctx, signature, SIGNATURE_LEN, challenge, CHALLENGE_LEN) == 1;
+
+cleanup:
+    EVP_PKEY_CTX_free(ctx);
+    return valid;
+}
+
+EVP_PKEY *auth_public_key_from_bytes(const unsigned char pk[AUTH_PK_LEN]) {
+    EVP_PKEY_CTX *ctx = NULL;
+    EVP_PKEY     *key = NULL;
+
+    ctx = EVP_PKEY_CTX_new_from_name(NULL, "ML-DSA-87", NULL);
+
+    if (!ctx)
+        goto cleanup;
+
+    if (EVP_PKEY_fromdata_init(ctx) != 1)
+        goto cleanup;
+
+    OSSL_PARAM params[] = {OSSL_PARAM_octet_string(OSSL_PKEY_PARAM_PUB_KEY, (void *)pk, AUTH_PK_LEN), OSSL_PARAM_END};
+
+    if (EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, params) != 1) {
+        EVP_PKEY_free(key);
+        key = NULL;
+    }
+
+cleanup:
+    EVP_PKEY_CTX_free(ctx);
+    return key;
 }
 
 struct upload_status {
@@ -1876,7 +1921,18 @@ static cJSON *finish_auth(uint32_t uid, uint8_t *signature, ThreadData *td) {
         return server_error(E_INTERNALERR, "Failed to fetch auth_pk from account by uid; please try again");
     }
 
-    if (crypto_sign_verify_detached(signature, td->sent_challenge, CHALLENGE_LEN, auth_pk)) {
+    EVP_PKEY *public_key = auth_public_key_from_bytes(auth_pk);
+
+    if (!public_key) {
+        td->ed = D_NONE;
+        return server_error(E_BADSIGNATURE, "Challenge verification failed: invalid public key");
+    }
+
+    int valid = auth_verify_challenge(public_key, td->sent_challenge, signature);
+
+    EVP_PKEY_free(public_key);
+
+    if (!valid) {
         td->ed = D_NONE;
         return server_error(E_BADSIGNATURE, "Challenge verification failed: invalid signature");
     }
@@ -2582,7 +2638,7 @@ static int handle_request(char *request, int request_len, char *response_buf, si
         case D_CHALLENGE_RESPONSE:
             if (request_len < (int)strlen("DATA") + (int)SIGNATURE_LEN + 3) {
                 response_j = server_error(
-                    E_INVALIDDATA, "Invalid response to challenge! (expected \"DATA\" + 64-byte signature + email)");
+                    E_INVALIDDATA, "Invalid response to challenge! (expected \"DATA\" + 4627-byte signature + email)");
                 goto send_response;
             }
 
@@ -2660,7 +2716,7 @@ send_response:
 
 // TODO: Possible ddos point (client can open connection and never send anything)
 static void handle_client_tls(SSL *ssl, char *ip) {
-    char buf[4500];
+    char buf[5120];
     int  n;
 
     // per-connection state
@@ -2721,7 +2777,7 @@ static void handle_client_tls(SSL *ssl, char *ip) {
             free(hex);
         }
 
-        char response[2048];
+        char response[MAX_RESPONSE_LEN];
         int  rlen = handle_request(buf, n, response, sizeof(response), &tdata);
 
         if (rlen == -1) {
@@ -2813,7 +2869,6 @@ static int save_server_data() {
     clean_tokens();
     if (save_tokens())
         err |= 2;
-    // not saving verification codes since they expire after an hour anyway
     return err;
 }
 
@@ -3059,10 +3114,6 @@ int main() {
         return 4;
     }
 
-    SSL_library_init();
-    SSL_load_error_strings();
-    OpenSSL_add_all_algorithms();
-
     ctx = SSL_CTX_new(TLS_server_method());
     if (!ctx) {
         openssl_log_errors();
@@ -3072,15 +3123,45 @@ int main() {
         return 5;
     }
 
-    if (SSL_CTX_use_certificate_file(ctx, SERVER_CRT, SSL_FILETYPE_PEM) <= 0 ||
-        SSL_CTX_use_PrivateKey_file(ctx, SERVER_KEY, SSL_FILETYPE_PEM) <= 0 ||
-        SSL_CTX_load_verify_locations(ctx, CA_CRT, NULL) <= 0) {
-        openssl_log_errors();
-        free_accounts();
-        if (tokens)
-            free(tokens);
-        return 6;
+    if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1) {
+        L_FATAL("Failed to enable TLS 1.3!");
+        goto ssl_init_error;
     }
+
+    // Require post-quantum hybrid key exchange
+    if (SSL_CTX_set1_groups_list(ctx, "SecP384r1MLKEM1024") != 1) {
+        L_FATAL("Failed to enable post-quantum key exchange!");
+        goto ssl_init_error;
+    }
+
+    if (SSL_CTX_use_certificate_file(ctx, SERVER_CRT, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ctx, SERVER_KEY, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_load_verify_locations(ctx, CA_CRT, NULL) != 1) {
+
+        L_FATAL("Failed to load TLS certificates!");
+        goto ssl_init_error;
+    }
+
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+        L_FATAL("TLS certificate/private key mismatch!");
+        goto ssl_init_error;
+    }
+
+    goto ssl_init_success;
+
+ssl_init_error:
+    openssl_log_errors();
+
+    SSL_CTX_free(ctx);
+    ctx = NULL;
+
+    free_accounts();
+    if (tokens)
+        free(tokens);
+
+    return 6;
+
+ssl_init_success:
 
     struct sigaction sa = {0};
     sa.sa_handler       = on_shutdown;
